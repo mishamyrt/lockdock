@@ -218,7 +218,12 @@ fn wait_for_dock_relocation(
         thread::sleep(RELOCATION_VERIFY_DELAY);
     }
 
-    RelocationOutcome::TimedOut
+    // The Dock may only be visible through Accessibility. Try it once after the fast probes.
+    if lockdock_display::dock_display().ok() == Some(display_id) {
+        RelocationOutcome::Relocated
+    } else {
+        RelocationOutcome::TimedOut
+    }
 }
 
 fn dock_probe_matches(display_id: DisplayId) -> bool {

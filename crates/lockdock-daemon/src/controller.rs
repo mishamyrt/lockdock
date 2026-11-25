@@ -115,27 +115,6 @@ pub(crate) fn reconcile_display_state(
     Ok(())
 }
 
-/// Reports whether the Dock is away from where the lock (or the saved
-/// preference, when the lock is not yet restored) wants it.
-pub(crate) fn dock_needs_healing(
-    preferences: &DisplayPreferences,
-    snapshot: &DisplaySnapshot,
-) -> bool {
-    match lock_target() {
-        Some(target) => lockdock_display::dock_window_display()
-            .is_some_and(|current| current != target),
-        None => preferred_active_display(preferences, snapshot).is_some(),
-    }
-}
-
-fn preferred_active_display(
-    preferences: &DisplayPreferences,
-    snapshot: &DisplaySnapshot,
-) -> Option<DisplayId> {
-    let identity = preferences.load().ok().flatten()?;
-    find_active_display_by_identity(&identity, snapshot)
-}
-
 fn relocate_display_until_current(display_id: DisplayId) -> Result<()> {
     let mut last_error = None;
 

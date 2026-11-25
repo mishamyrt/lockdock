@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 use lockdock_display::DisplayId;
 use lockdock_ipc::{CommandResult, Incoming, Response, Server};
 
-use crate::controller::{
-    dock_needs_healing, handle_request, reconcile_display_state,
-};
+use crate::controller::{handle_request, reconcile_display_state};
 use crate::display_lock::{
     clear_lock_target, refresh_display_cache, refresh_dock_support,
 };
@@ -133,34 +131,24 @@ fn poll_display_changes(
     state: &mut PollState,
 ) {
     let displays = lockdock_display::active_displays();
-    if displays == snapshot.displays {
-        state.pending_displays = None;
-        if state.info_retry_after.is_some_and(|after| Instant::now() >= after) {
-            refresh_display_info(snapshot, state);
-        }
-        // Bounds can change while the ID list stays the same (resolution
-        // switches, rearrangement); keep the suppression zones in sync.
-        refresh_display_cache();
-        if !refresh_dock_support() {
-            if let Err(error) = reconcile_display_state(preferences, snapshot) {
-                log_error!("Display reconcile failed: {error}");
-            }
+    if displays != snapshot.displays {
+        if state.pending_displays.as_deref() != Some(displays.as_slice()) {
+            state.pending_displays = Some(displays);
             return;
         }
-        heal_dock_position(preferences, snapshot, state);
-        return;
-    }
-
-    if state.pending_displays.as_deref() != Some(displays.as_slice()) {
-        state.pending_displays = Some(displays);
-        return;
+        snapshot.displays = displays;
+        refresh_display_info(snapshot, state);
+        state.clear_cooldown();
+    } else if state.info_retry_after.is_some_and(|after| Instant::now() >= after) {
+        refresh_display_info(snapshot, state);
     }
     state.pending_displays = None;
 
-    snapshot.displays = displays;
+    // Bounds can change without the display IDs changing.
     refresh_display_cache();
-    refresh_display_info(snapshot, state);
-
+    if state.in_cooldown() && refresh_dock_support() {
+        return;
+    }
     if let Err(error) = reconcile_display_state(preferences, snapshot) {
         log_error!("Display reconcile failed: {error}");
         state.start_cooldown();
@@ -178,26 +166,6 @@ fn refresh_display_info(snapshot: &mut DisplaySnapshot, state: &mut PollState) {
             log_error!("Display info refresh failed: {error}");
         }
     }
-}
-
-/// Moves the Dock back when it drifted away from the locked display without a
-/// display change (relocation given up earlier, Dock moved by macOS itself).
-fn heal_dock_position(
-    preferences: &DisplayPreferences,
-    snapshot: &mut DisplaySnapshot,
-    state: &mut PollState,
-) {
-    if state.in_cooldown() || !dock_needs_healing(preferences, snapshot) {
-        return;
-    }
-
-    log_info!("Dock is away from the locked display; reconciling");
-    if let Err(error) = reconcile_display_state(preferences, snapshot) {
-        log_error!("Display reconcile failed: {error}");
-        state.start_cooldown();
-        return;
-    }
-    state.clear_cooldown();
 }
 
 fn handle_incoming(
