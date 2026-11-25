@@ -103,11 +103,18 @@ pub(crate) fn find_active_display_by_identity(
         return None;
     }
 
-    snapshot.displays.iter().copied().find(|display_id| {
-        display_identity(*display_id, &snapshot.info)
-            .map(|current| current == *identity)
-            .unwrap_or(false)
-    })
+    let mut matched = None;
+    for &id in &snapshot.displays {
+        // A display missing from a partial profiler result might also match.
+        snapshot.info.get(&id)?;
+        if display_identity(id, &snapshot.info).as_ref().ok() == Some(identity) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(id);
+        }
+    }
+    matched
 }
 
 pub(crate) fn display_identity_is_valid(identity: &DisplayIdentity) -> bool {
@@ -120,6 +127,27 @@ pub(crate) fn display_identity_is_valid(identity: &DisplayIdentity) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_only_unambiguous_display_identities() {
+        let info = DisplayInfo {
+            name: String::new(),
+            is_builtin: false,
+            vendor_number: 1,
+            model_number: 2,
+            serial_number: 0,
+        };
+        let mut snapshot = DisplaySnapshot {
+            displays: vec![7, 9],
+            info: HashMap::from([(7, info.clone())]),
+        };
+        let identity = display_identity(7, &snapshot.info).unwrap();
+        assert_eq!(find_active_display_by_identity(&identity, &snapshot), None);
+        snapshot.info.insert(9, info);
+        assert_eq!(find_active_display_by_identity(&identity, &snapshot), None);
+        snapshot.displays.remove(0);
+        assert_eq!(find_active_display_by_identity(&identity, &snapshot), Some(9));
+    }
 
     #[test]
     fn reports_current_display_when_dock_becomes_available() {
