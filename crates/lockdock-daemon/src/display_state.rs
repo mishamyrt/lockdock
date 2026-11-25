@@ -19,13 +19,6 @@ pub(crate) struct DisplayIdentity {
     pub(crate) serial_number: u32,
 }
 
-impl DisplaySnapshot {
-    pub(crate) fn refresh_info(&mut self) -> Result<()> {
-        self.info = lockdock_display::load_display_info()?;
-        Ok(())
-    }
-}
-
 pub(crate) fn build_state(
     snapshot: &DisplaySnapshot,
     current: DisplayId,

@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lockdock_display::DisplayId;
+use lockdock_display::{DisplayId, DisplayInfo};
 use lockdock_ipc::{CommandResult, Incoming, Response, Server};
 
 use crate::controller::{apply_unlock, handle_request, reconcile_display_state};
@@ -92,7 +93,7 @@ pub fn run(config: &Config) -> Result<()> {
     let preferences = DisplayPreferences::new()?;
     let mut snapshot = DisplaySnapshot {
         displays: lockdock_display::active_displays(),
-        info: Default::default(),
+        info: HashMap::new(),
     };
     let (sender, receiver) = mpsc::channel();
 
@@ -158,6 +159,7 @@ fn poll_display_changes(
             return;
         }
         snapshot.displays = displays;
+        snapshot.info.clear();
         refresh_display_info(snapshot, state);
         state.clear_cooldown();
     } else if state.info_retry_after.is_some_and(|after| Instant::now() >= after) {
@@ -171,14 +173,25 @@ fn poll_display_changes(
 }
 
 fn refresh_display_info(snapshot: &mut DisplaySnapshot, state: &mut PollState) {
-    match snapshot.refresh_info() {
-        Ok(()) => state.info_retry_after = None,
-        Err(error) => {
-            state.info_retry_after =
-                Some(Instant::now() + DISPLAY_INFO_RETRY_INTERVAL);
-            log_error!("Display info refresh failed: {error}");
+    apply_display_info(snapshot, state, lockdock_display::load_display_info());
+}
+
+fn apply_display_info(
+    snapshot: &mut DisplaySnapshot,
+    state: &mut PollState,
+    result: lockdock_display::Result<HashMap<DisplayId, DisplayInfo>>,
+) {
+    match result {
+        Ok(info) => {
+            snapshot.info.extend(info);
+            if snapshot.displays.iter().all(|id| snapshot.info.contains_key(id)) {
+                state.info_retry_after = None;
+                return;
+            }
         }
+        Err(error) => log_error!("Display info refresh failed: {error}"),
     }
+    state.info_retry_after = Some(Instant::now() + DISPLAY_INFO_RETRY_INTERVAL);
 }
 
 fn handle_incoming(
@@ -196,5 +209,38 @@ fn handle_incoming(
 
     if let Err(error) = incoming.respond(&response) {
         log_error!("IPC response failed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_missing_metadata_and_keeps_known_displays() {
+        let mut snapshot =
+            DisplaySnapshot { displays: vec![1, 2], info: HashMap::new() };
+        let mut state = PollState::default();
+        let info = DisplayInfo {
+            name: "Monitor".into(),
+            is_builtin: false,
+            vendor_number: 1,
+            model_number: 3,
+            serial_number: 0,
+        };
+        apply_display_info(
+            &mut snapshot,
+            &mut state,
+            Ok(HashMap::from([(1, info.clone())])),
+        );
+        assert!(state.info_retry_after.is_some());
+        assert!(snapshot.info.contains_key(&1));
+        apply_display_info(
+            &mut snapshot,
+            &mut state,
+            Ok(HashMap::from([(2, info)])),
+        );
+        assert!(state.info_retry_after.is_none());
+        assert_eq!(snapshot.info.len(), 2);
     }
 }
