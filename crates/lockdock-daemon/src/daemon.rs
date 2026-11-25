@@ -22,6 +22,21 @@ const DISPLAY_INFO_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 /// move the Dock again, so retries do not keep grabbing the cursor.
 const RECONCILE_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
+type DisplayInfoResult = lockdock_display::Result<HashMap<DisplayId, DisplayInfo>>;
+
+enum Event {
+    Request(Incoming),
+    DisplayInfo(DisplayInfoResult),
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum InfoLoad {
+    #[default]
+    Idle,
+    Loading,
+    Obsolete,
+}
+
 #[derive(Default)]
 struct PollState {
     /// A changed display list is acted upon only after it is observed on two
@@ -30,6 +45,7 @@ struct PollState {
     pending_displays: Option<Vec<DisplayId>>,
     unsupported_dock_cleared: bool,
     info_retry_after: Option<Instant>,
+    info_load: InfoLoad,
     reconcile_cooldown_until: Option<Instant>,
 }
 
@@ -99,17 +115,18 @@ pub fn run(config: &Config) -> Result<()> {
 
     let mut poll_state = PollState::default();
 
-    refresh_display_info(&mut snapshot, &mut poll_state);
+    request_display_info(&mut poll_state, &sender);
     poll_state.reconcile(&preferences, &snapshot);
 
     log_info!("lockdock daemon listening on {}", listener.socket_path().display());
 
     let socket_path = listener.socket_path().to_owned();
+    let ipc_sender = sender.clone();
     let accept_thread = thread::spawn(move || {
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             match listener.accept_incoming() {
                 Ok(incoming) => {
-                    if sender.send(incoming).is_err() {
+                    if ipc_sender.send(Event::Request(incoming)).is_err() {
                         break;
                     }
                 }
@@ -125,13 +142,31 @@ pub fn run(config: &Config) -> Result<()> {
     let mut next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
         if Instant::now() >= next_poll {
-            poll_display_changes(&preferences, &mut snapshot, &mut poll_state);
+            poll_display_changes(
+                &preferences,
+                &mut snapshot,
+                &mut poll_state,
+                &sender,
+            );
             next_poll = Instant::now() + DISPLAY_POLL_INTERVAL;
         }
 
         let timeout = next_poll.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(timeout) {
-            Ok(incoming) => handle_incoming(incoming, &preferences, &snapshot),
+            Ok(Event::Request(incoming)) => {
+                handle_incoming(incoming, &preferences, &snapshot);
+            }
+            Ok(Event::DisplayInfo(result)) => {
+                if std::mem::take(&mut poll_state.info_load) == InfoLoad::Obsolete {
+                    request_display_info(&mut poll_state, &sender);
+                } else if lockdock_display::active_displays() == snapshot.displays {
+                    apply_display_info(&mut snapshot, &mut poll_state, result);
+                    poll_state.reconcile(&preferences, &snapshot);
+                } else {
+                    // Let the poll loop settle the display list before retrying.
+                    poll_state.info_retry_after = Some(Instant::now());
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -151,6 +186,7 @@ fn poll_display_changes(
     preferences: &DisplayPreferences,
     snapshot: &mut DisplaySnapshot,
     state: &mut PollState,
+    sender: &mpsc::Sender<Event>,
 ) {
     let displays = lockdock_display::active_displays();
     if displays != snapshot.displays {
@@ -160,10 +196,10 @@ fn poll_display_changes(
         }
         snapshot.displays = displays;
         snapshot.info.clear();
-        refresh_display_info(snapshot, state);
+        request_display_info(state, sender);
         state.clear_cooldown();
     } else if state.info_retry_after.is_some_and(|after| Instant::now() >= after) {
-        refresh_display_info(snapshot, state);
+        request_display_info(state, sender);
     }
     state.pending_displays = None;
 
@@ -172,14 +208,31 @@ fn poll_display_changes(
     state.reconcile(preferences, snapshot);
 }
 
-fn refresh_display_info(snapshot: &mut DisplaySnapshot, state: &mut PollState) {
-    apply_display_info(snapshot, state, lockdock_display::load_display_info());
+fn request_display_info(state: &mut PollState, sender: &mpsc::Sender<Event>) {
+    state.info_retry_after = None;
+    if state.info_load != InfoLoad::Idle {
+        state.info_load = InfoLoad::Obsolete;
+        return;
+    }
+
+    let sender = sender.clone();
+    match thread::Builder::new().spawn(move || {
+        let _ =
+            sender.send(Event::DisplayInfo(lockdock_display::load_display_info()));
+    }) {
+        Ok(_) => state.info_load = InfoLoad::Loading,
+        Err(error) => {
+            log_error!("Could not start display info lookup: {error}");
+            state.info_retry_after =
+                Some(Instant::now() + DISPLAY_INFO_RETRY_INTERVAL);
+        }
+    }
 }
 
 fn apply_display_info(
     snapshot: &mut DisplaySnapshot,
     state: &mut PollState,
-    result: lockdock_display::Result<HashMap<DisplayId, DisplayInfo>>,
+    result: DisplayInfoResult,
 ) {
     match result {
         Ok(info) => {
@@ -215,6 +268,21 @@ fn handle_incoming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_changes_invalidate_the_running_lookup() {
+        let (sender, receiver) = mpsc::channel();
+        let mut state =
+            PollState { info_load: InfoLoad::Loading, ..PollState::default() };
+        request_display_info(&mut state, &sender);
+        request_display_info(&mut state, &sender);
+        assert!(state.info_load == InfoLoad::Obsolete);
+        drop(sender);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
 
     #[test]
     fn retries_missing_metadata_and_keeps_known_displays() {
