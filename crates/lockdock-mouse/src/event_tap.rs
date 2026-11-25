@@ -10,7 +10,7 @@ type Handler = Box<dyn Fn(Point) -> bool + Send + 'static>;
 
 static HANDLER: OnceLock<Mutex<Option<Handler>>> = OnceLock::new();
 
-pub struct EventTap;
+pub struct EventTap(());
 
 impl EventTap {
     pub fn start(handler: impl Fn(Point) -> bool + Send + 'static) -> Result<Self> {
@@ -29,7 +29,7 @@ impl EventTap {
         if unsafe {
             ffi::lockdock_mouse_start_event_tap(error.as_mut_ptr(), error.len())
         } {
-            Ok(Self)
+            Ok(Self(()))
         } else {
             clear_handler();
             let message =
