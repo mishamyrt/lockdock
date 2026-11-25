@@ -72,7 +72,7 @@ fn apply_set_state(
     Ok(())
 }
 
-fn apply_unlock(preferences: &DisplayPreferences) -> Result<()> {
+pub(crate) fn apply_unlock(preferences: &DisplayPreferences) -> Result<()> {
     preferences.clear()?;
     clear_lock_target();
     Ok(())
@@ -82,10 +82,6 @@ pub(crate) fn reconcile_display_state(
     preferences: &DisplayPreferences,
     snapshot: &DisplaySnapshot,
 ) -> Result<()> {
-    if !refresh_dock_support() {
-        return apply_unlock(preferences);
-    }
-
     if let Some(locked_display) = lock_target() {
         if !snapshot.displays.contains(&locked_display) {
             clear_lock_target();

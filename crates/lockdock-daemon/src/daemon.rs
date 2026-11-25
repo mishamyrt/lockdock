@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use lockdock_display::DisplayId;
 use lockdock_ipc::{CommandResult, Incoming, Response, Server};
 
-use crate::controller::{handle_request, reconcile_display_state};
+use crate::controller::{apply_unlock, handle_request, reconcile_display_state};
 use crate::display_lock::{
-    clear_lock_target, refresh_display_cache, refresh_dock_support,
+    clear_lock_target, lock_target, refresh_display_cache, refresh_dock_support,
 };
 use crate::display_state::DisplaySnapshot;
 use crate::preferences::DisplayPreferences;
@@ -27,11 +27,35 @@ struct PollState {
     /// consecutive polls, so reconcile does not run while macOS is still
     /// rearranging displays.
     pending_displays: Option<Vec<DisplayId>>,
+    unsupported_dock_cleared: bool,
     info_retry_after: Option<Instant>,
     reconcile_cooldown_until: Option<Instant>,
 }
 
 impl PollState {
+    fn reconcile(
+        &mut self,
+        preferences: &DisplayPreferences,
+        snapshot: &DisplaySnapshot,
+    ) {
+        if !refresh_dock_support() {
+            if !self.unsupported_dock_cleared || lock_target().is_some() {
+                match apply_unlock(preferences) {
+                    Ok(()) => self.unsupported_dock_cleared = true,
+                    Err(error) => log_error!("Dock unlock failed: {error}"),
+                }
+            }
+            return;
+        }
+        self.unsupported_dock_cleared = false;
+        if !self.in_cooldown() {
+            if let Err(error) = reconcile_display_state(preferences, snapshot) {
+                log_error!("Display reconcile failed: {error}");
+                self.start_cooldown();
+            }
+        }
+    }
+
     fn in_cooldown(&self) -> bool {
         self.reconcile_cooldown_until.is_some_and(|until| Instant::now() < until)
     }
@@ -75,10 +99,7 @@ pub fn run(config: &Config) -> Result<()> {
     let mut poll_state = PollState::default();
 
     refresh_display_info(&mut snapshot, &mut poll_state);
-    if let Err(error) = reconcile_display_state(&preferences, &snapshot) {
-        log_error!("Display reconcile failed: {error}");
-        poll_state.start_cooldown();
-    }
+    poll_state.reconcile(&preferences, &snapshot);
 
     log_info!("lockdock daemon listening on {}", listener.socket_path().display());
 
@@ -146,15 +167,7 @@ fn poll_display_changes(
 
     // Bounds can change without the display IDs changing.
     refresh_display_cache();
-    if state.in_cooldown() && refresh_dock_support() {
-        return;
-    }
-    if let Err(error) = reconcile_display_state(preferences, snapshot) {
-        log_error!("Display reconcile failed: {error}");
-        state.start_cooldown();
-    } else {
-        state.clear_cooldown();
-    }
+    state.reconcile(preferences, snapshot);
 }
 
 fn refresh_display_info(snapshot: &mut DisplaySnapshot, state: &mut PollState) {

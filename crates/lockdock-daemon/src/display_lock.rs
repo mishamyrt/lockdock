@@ -78,7 +78,6 @@ pub(crate) fn refresh_display_cache() {
 
 fn should_suppress_event(point: Point) -> bool {
     if !DOCK_SUPPORTED.load(Ordering::SeqCst) {
-        LOCK_TARGET.store(0, Ordering::SeqCst);
         return false;
     }
 
