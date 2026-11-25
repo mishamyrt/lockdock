@@ -68,16 +68,18 @@ pub fn run(config: &Config) -> Result<()> {
     install_termination_handler();
     let listener = Server::bind(&config.socket_path)?;
     let preferences = DisplayPreferences::new()?;
-    let mut snapshot = DisplaySnapshot::load()?;
+    let mut snapshot = DisplaySnapshot {
+        displays: lockdock_display::active_displays(),
+        info: Default::default(),
+    };
     let (sender, receiver) = mpsc::channel();
 
     let mut poll_state = PollState::default();
 
+    refresh_display_info(&mut snapshot, &mut poll_state);
     if let Err(error) = reconcile_display_state(&preferences, &snapshot) {
         log_error!("Display reconcile failed: {error}");
         poll_state.start_cooldown();
-    } else if let Err(error) = snapshot.refresh_status() {
-        log_error!("Display status refresh failed: {error}");
     }
 
     log_info!("lockdock daemon listening on {}", listener.socket_path().display());
@@ -109,7 +111,7 @@ pub fn run(config: &Config) -> Result<()> {
 
         let timeout = next_poll.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(timeout) {
-            Ok(incoming) => handle_incoming(incoming, &preferences, &mut snapshot),
+            Ok(incoming) => handle_incoming(incoming, &preferences, &snapshot),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -131,7 +133,7 @@ fn poll_display_changes(
     state: &mut PollState,
 ) {
     let displays = lockdock_display::active_displays();
-    if displays == snapshot.status.displays {
+    if displays == snapshot.displays {
         state.pending_displays = None;
         if state.info_retry_after.is_some_and(|after| Instant::now() >= after) {
             refresh_display_info(snapshot, state);
@@ -139,9 +141,6 @@ fn poll_display_changes(
         // Bounds can change while the ID list stays the same (resolution
         // switches, rearrangement); keep the suppression zones in sync.
         refresh_display_cache();
-        if let Err(error) = snapshot.refresh_location() {
-            log_error!("Display status refresh failed: {error}");
-        }
         if !refresh_dock_support() {
             if let Err(error) = reconcile_display_state(preferences, snapshot) {
                 log_error!("Display reconcile failed: {error}");
@@ -158,21 +157,15 @@ fn poll_display_changes(
     }
     state.pending_displays = None;
 
+    snapshot.displays = displays;
     refresh_display_cache();
     refresh_display_info(snapshot, state);
-    if let Err(error) = snapshot.refresh_status() {
-        log_error!("Display status refresh failed: {error}");
-        return;
-    }
 
     if let Err(error) = reconcile_display_state(preferences, snapshot) {
         log_error!("Display reconcile failed: {error}");
         state.start_cooldown();
     } else {
         state.clear_cooldown();
-        if let Err(error) = snapshot.refresh_status() {
-            log_error!("Display status refresh failed: {error}");
-        }
     }
 }
 
@@ -205,15 +198,12 @@ fn heal_dock_position(
         return;
     }
     state.clear_cooldown();
-    if let Err(error) = snapshot.refresh_status() {
-        log_error!("Display status refresh failed: {error}");
-    }
 }
 
 fn handle_incoming(
     incoming: Incoming,
     preferences: &DisplayPreferences,
-    snapshot: &mut DisplaySnapshot,
+    snapshot: &DisplaySnapshot,
 ) {
     let response = match &incoming.request {
         Ok(request) => handle_request(request, preferences, snapshot),

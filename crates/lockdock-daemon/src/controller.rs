@@ -8,8 +8,7 @@ use crate::display_lock::{
     clear_lock_target, lock_target, refresh_dock_support, set_lock_target,
 };
 use crate::display_state::{
-    build_state, display_identity, find_active_display_by_identity,
-    find_display_index, query_display_status, DisplaySnapshot,
+    build_state, display_identity, find_active_display_by_identity, DisplaySnapshot,
 };
 use crate::preferences::DisplayPreferences;
 use crate::relocation::relocate_display;
@@ -22,11 +21,14 @@ const RELOCATION_SETTLE_DELAY: Duration = Duration::from_millis(250);
 pub(crate) fn handle_request(
     request: &Request,
     preferences: &DisplayPreferences,
-    snapshot: &mut DisplaySnapshot,
+    snapshot: &DisplaySnapshot,
 ) -> Response {
     match request {
-        Request::GetState => match snapshot.refresh_location() {
-            Ok(()) => Response::State(build_state(snapshot)),
+        Request::GetState => match lockdock_display::dock_display()
+            .map_err(Error::from)
+            .and_then(|id| build_state(snapshot, id))
+        {
+            Ok(state) => Response::State(state),
             Err(error) => failed(&error),
         },
         Request::SetState { target } => {
@@ -45,12 +47,11 @@ pub(crate) fn handle_request(
 fn apply_set_state(
     target_index: usize,
     preferences: &DisplayPreferences,
-    snapshot: &mut DisplaySnapshot,
+    snapshot: &DisplaySnapshot,
 ) -> Result<()> {
-    let display_id =
-        *snapshot.status.displays.get(target_index).ok_or_else(|| {
-            Error::Operation(format!("Display index {target_index} is out of range"))
-        })?;
+    let display_id = *snapshot.displays.get(target_index).ok_or_else(|| {
+        Error::Operation(format!("Display index {target_index} is out of range"))
+    })?;
 
     if !refresh_dock_support() {
         return Err(Error::Operation(
@@ -68,7 +69,6 @@ fn apply_set_state(
 
     set_lock_target(display_id)?;
     preferences.save(&identity)?;
-    snapshot.refresh_status()?;
     Ok(())
 }
 
@@ -87,13 +87,12 @@ pub(crate) fn reconcile_display_state(
     }
 
     if let Some(locked_display) = lock_target() {
-        if find_display_index(locked_display, &snapshot.status).is_none() {
+        if !snapshot.displays.contains(&locked_display) {
             clear_lock_target();
             return Ok(());
         }
 
-        let status = query_display_status()?;
-        if status.displays[status.location_index] == locked_display {
+        if lockdock_display::dock_display()? == locked_display {
             return Ok(());
         }
 
@@ -109,8 +108,7 @@ pub(crate) fn reconcile_display_state(
         return Ok(());
     };
 
-    let status = query_display_status()?;
-    if status.displays[status.location_index] != preferred_display {
+    if lockdock_display::dock_display()? != preferred_display {
         relocate_display_until_current(preferred_display)?;
     }
     set_lock_target(preferred_display)?;
@@ -159,12 +157,9 @@ fn relocate_display_until_current(display_id: DisplayId) -> Result<()> {
 
         thread::sleep(RELOCATION_SETTLE_DELAY);
 
-        match query_display_status() {
-            Ok(status) if status.displays[status.location_index] == display_id => {
-                return Ok(())
-            }
-            Ok(status) => {
-                let current = status.displays[status.location_index];
+        match lockdock_display::dock_display() {
+            Ok(current) if current == display_id => return Ok(()),
+            Ok(current) => {
                 last_error = Some(format!(
                     "Dock is on display {current} (expected {display_id})"
                 ));

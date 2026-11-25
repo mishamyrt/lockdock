@@ -7,14 +7,8 @@ use crate::display_lock::lock_target;
 use crate::{Error, Result};
 
 pub(crate) struct DisplaySnapshot {
-    pub(crate) status: DisplayStatus,
-    pub(crate) info: HashMap<DisplayId, DisplayInfo>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DisplayStatus {
     pub(crate) displays: Vec<DisplayId>,
-    pub(crate) location_index: usize,
+    pub(crate) info: HashMap<DisplayId, DisplayInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,46 +20,34 @@ pub(crate) struct DisplayIdentity {
 }
 
 impl DisplaySnapshot {
-    pub(crate) fn load() -> Result<Self> {
-        Ok(Self {
-            status: query_display_status()?,
-            info: lockdock_display::load_display_info()?,
-        })
-    }
-
-    pub(crate) fn refresh_status(&mut self) -> Result<()> {
-        self.status = query_display_status()?;
-        Ok(())
-    }
-
-    pub(crate) fn refresh_location(&mut self) -> Result<()> {
-        let dock_display = lockdock_display::dock_display()?;
-        self.status.location_index = find_display_index(dock_display, &self.status)
-            .ok_or_else(|| Error::Operation("invalid display status".to_owned()))?;
-        Ok(())
-    }
-
     pub(crate) fn refresh_info(&mut self) -> Result<()> {
         self.info = lockdock_display::load_display_info()?;
         Ok(())
     }
 }
 
-pub(crate) fn build_state(snapshot: &DisplaySnapshot) -> State {
+pub(crate) fn build_state(
+    snapshot: &DisplaySnapshot,
+    current: DisplayId,
+) -> Result<State> {
+    let location = snapshot
+        .displays
+        .iter()
+        .position(|id| *id == current)
+        .ok_or_else(|| Error::Operation("invalid display status".to_owned()))?;
     let target = lock_target().and_then(|display_id| {
-        snapshot.status.displays.iter().position(|display| *display == display_id)
+        snapshot.displays.iter().position(|display| *display == display_id)
     });
 
-    State {
+    Ok(State {
         displays: snapshot
-            .status
             .displays
             .iter()
             .map(|display_id| display_label(*display_id, &snapshot.info))
             .collect(),
-        location: snapshot.status.location_index,
+        location,
         target,
-    }
+    })
 }
 
 fn display_label(
@@ -109,17 +91,6 @@ pub(crate) fn display_identity(
     }
 }
 
-pub(crate) fn query_display_status() -> Result<DisplayStatus> {
-    let displays = lockdock_display::active_displays();
-    let dock_display = lockdock_display::dock_display()?;
-    let location_index = displays
-        .iter()
-        .position(|display| *display == dock_display)
-        .ok_or_else(|| Error::Operation("invalid display status".to_owned()))?;
-
-    Ok(DisplayStatus { displays, location_index })
-}
-
 fn missing_identity() -> Error {
     Error::Operation("could not identify target display".to_owned())
 }
@@ -132,18 +103,11 @@ pub(crate) fn find_active_display_by_identity(
         return None;
     }
 
-    snapshot.status.displays.iter().copied().find(|display_id| {
+    snapshot.displays.iter().copied().find(|display_id| {
         display_identity(*display_id, &snapshot.info)
             .map(|current| current == *identity)
             .unwrap_or(false)
     })
-}
-
-pub(crate) fn find_display_index(
-    display_id: DisplayId,
-    status: &DisplayStatus,
-) -> Option<usize> {
-    status.displays.iter().position(|display| *display == display_id)
 }
 
 pub(crate) fn display_identity_is_valid(identity: &DisplayIdentity) -> bool {
@@ -151,4 +115,18 @@ pub(crate) fn display_identity_is_valid(identity: &DisplayIdentity) -> bool {
         || identity.vendor_number != 0
         || identity.model_number != 0
         || identity.serial_number != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_current_display_when_dock_becomes_available() {
+        let snapshot = DisplaySnapshot { displays: vec![7], info: HashMap::new() };
+        assert!(build_state(&snapshot, 3).is_err());
+        let state = build_state(&snapshot, 7).unwrap();
+        assert_eq!(state.displays, ["Display-7"]);
+        assert_eq!(state.location, 0);
+    }
 }
